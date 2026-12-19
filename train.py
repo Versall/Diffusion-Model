@@ -4,12 +4,12 @@ import argparse
 import math
 from pathlib import Path
 import torch
-from model import RegisterViT
+from model import MODELS
 from optim import DirectAdamW, check_optimizer, checked, clip_checked, cpu_state
 from diffusion import losses, sample, METHODS, STEPS
 
 
-def main(*, device="auto", batch=8, micro=2, out="runs", all_steps=False):
+def main(*, device="auto", batch=8, micro=2, out="runs/tiny", all_steps=False):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     print("MNIST RegisterViT | torch", torch.__version__)
@@ -27,6 +27,7 @@ def main(*, device="auto", batch=8, micro=2, out="runs", all_steps=False):
     parser.add_argument("--sync", action="store_true", help="Synchronize each microbatch for diagnosis")
     parser.add_argument("--method", choices=(*METHODS, "all"), default="two")
     parser.add_argument("--limit", type=int, default=0, help="Subset size per split for integration tests")
+    parser.add_argument("--arch", choices=MODELS, help="Default tiny for training, inferred for saved models")
     a = parser.parse_args()
     if a.steps not in STEPS or a.limit < 0:
         parser.error("Use 2-5 steps and a nonnegative limit")
@@ -70,7 +71,23 @@ def run(a, method, parser):
     if a.smoke and device.type != "cuda":
         print("Checking optimizer...")
         check_optimizer(device)
-    net = RegisterViT().to(device)
+    out = Path(a.out) / method
+    ck = out / "last.pt"
+    state = None
+    if (a.resume or a.sample) and not a.smoke:
+        if not ck.is_file():
+            parser.error(f"Missing {ck}. Use --out runs for original checkpoints.")
+        state = torch.load(ck, map_location="cpu", weights_only=True)
+        saved_arch = state.get("arch", "legacy")
+        # Earlier tiny checkpoints used learned residual gains.
+        if saved_arch == "tiny" and "condition_gain" in state["ema"]:
+            saved_arch = "residual"
+        if saved_arch not in MODELS or (a.arch and a.arch != saved_arch):
+            parser.error(f"Checkpoint architecture mismatch: {saved_arch}")
+        a.arch = saved_arch
+    a.arch = a.arch or "tiny"
+    print("Architecture:", a.arch)
+    net = MODELS[a.arch]().to(device)
     if device.type == "cuda":
         opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=.01, fused=True)
     else:
@@ -88,6 +105,9 @@ def run(a, method, parser):
         print("Gradient norm", clip_checked(net, "smoke"))
         for p in (net.reg, net.label.weight, net.time[0].weight):
             assert p.grad is not None and p.grad.cpu().isfinite().all() and p.grad.cpu().abs().sum() > 0
+        if net.condition_gain is not None:
+            grad = net.condition_gain.grad.cpu()
+            assert torch.isfinite(grad).all() and (grad.abs() > 0).all()
         print("Smoke: AdamW")
         opt.step()
         assert not torch.equal(old.cpu(), net.out[-1].weight.cpu())
@@ -100,14 +120,11 @@ def run(a, method, parser):
 
     from torchvision import datasets, transforms
     from torchvision.utils import save_image
-    out = Path(a.out) / method
     out.mkdir(exist_ok=True, parents=True)
-    ck = out / "last.pt"
-    ema = RegisterViT().to(device).eval().requires_grad_(False)
+    ema = MODELS[a.arch]().to(device).eval().requires_grad_(False)
     ema.load_state_dict(net.state_dict())
     start = 0
-    if a.resume or a.sample:
-        state = torch.load(ck, map_location="cpu", weights_only=True)
+    if state is not None:
         if state["method"] != method:
             parser.error("Checkpoint method mismatch")
         ema.load_state_dict(state["ema"])
@@ -237,7 +254,7 @@ def run(a, method, parser):
             f.write(",".join(map(str, [epoch]+metrics))+"\n")
         print("Saving checkpoint...")
         tmp = out / "next.pt"
-        torch.save(cpu_state(dict(method=method, epoch=epoch, net=net.state_dict(), ema=ema.state_dict(),
+        torch.save(cpu_state(dict(arch=a.arch, method=method, epoch=epoch, net=net.state_dict(), ema=ema.state_dict(),
                         opt=opt.state_dict(), tb=a.tb, weight=a.weight)), tmp)
         tmp.replace(ck)
         if epoch == 1 or epoch % 5 == 0 or epoch == a.epochs:

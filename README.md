@@ -1,46 +1,34 @@
-# MNIST dengan RegisterViT
+# MNIST dengan ViT-Tiny
 
-Jalankan dari folder proyek menggunakan uv dan Python 3.12. Instalasi
-pertama memerlukan internet. Pilih satu dari dua skrip di bawah.
+Model default memakai 12 blok, 3 head per blok, lebar 192, MLP 768 dan
+patch 4 x 4. Urutan 55 token terdiri dari waktu, kelas, 4 register dan
+49 patch. Setiap blok menerima token waktu dan kelas asli melalui
+concatenation. Setelah self-attention dan MLP, hanya 4 register dan 49 patch
+yang diteruskan. Embedding waktu dan kelas dilatih melalui semua blok.
+Checkpoint tiny lama dengan condition_gain dikenali sebagai residual
+saat dimuat. Mulai training baru untuk menguji injeksi token ini.
 
-## Training umum
+## Training
 
-Perangkat dipilih otomatis. Gunakan --device cpu atau --device dml
-untuk memilih secara manual. Batch 8, microbatch 2, hasil di runs/.
-
-~~~powershell
-uv run --locked train.py --method all --quick
-uv run --locked train.py --method all --epochs 50 --all-steps
-uv run --locked train.py --method all --sample --all-steps
-uv run --locked compare.py --epoch 50
-~~~
-
-## Training CUDA 13.4
-
-Gunakan driver NVIDIA yang mendukung CUDA 13.4. uv membaca dependensi
-dari train_cuda134.py dan lockfile tersendiri. Gunakan uv run agar paket
-CUDA terpisah dari lingkungan DirectML. Batch 64, microbatch 32, FP32,
-AdamW fused, hasil di runs/rtx/. Jika memori kurang gunakan --micro 16.
+Jalankan dari folder proyek dengan uv, Python 3.12 dan driver CUDA 13.4.
+Hasil default berada di runs/tiny/<metode>. Gunakan --device cpu untuk CPU.
 
 ~~~powershell
-uv run --locked train_cuda134.py --method all --smoke
-uv run --locked train_cuda134.py --method all --quick
-uv run --locked train_cuda134.py --method all --epochs 50
-uv run --locked train_cuda134.py --method all --sample
-uv run --no-project --with pillow compare.py --out runs/rtx --epoch 50
+uv run --locked train.py --device cuda --method all --smoke
+uv run --locked train.py --device cuda --method all --batch 1028 --micro 32 --epochs 50 --all-steps
+uv run --locked train.py --device cuda --method all --sample --all-steps
+uv run --locked compare.py --out runs/tiny --epoch 50
 ~~~
 
---smoke menguji data sintetis. --quick melatih tiga batch MNIST tanpa
-menyimpan bobot. --method all menjalankan metode secara bergiliran.
-Pilih --method two, one atau ddpm untuk satu eksperimen. Untuk melanjutkan
-tambahkan --resume --epochs 50 dengan konfigurasi yang sama. Angka 50
-adalah target epoch total. Untuk eksperimen baru gunakan --out yang berbeda.
-CUDA menghasilkan 2 sampai 5 langkah secara default. Untuk satu jumlah
-langkah gunakan --no-all-steps --steps 3. Tambahkan --digit 7 pada perintah
-sampling dan perbandingan untuk satu kelas.
+Pilih --method two, one atau ddpm untuk satu model. --quick menjalankan
+tiga batch MNIST. Jika memori terbatas, kecilkan --micro. Untuk melanjutkan,
+tambahkan --resume pada perintah training dengan target epoch total.
+Simpan eksperimen baru di folder terpisah dengan --out.
 
-Model memakai 49 patch, 4 register, 1 token waktu dan 1 token kelas. Semua token
-berubah di setiap blok. Backbone berukuran 192 dimensi, 8 blok, 6 head.
+Checkpoint menyimpan arsitektur. Saat --resume atau --sample, checkpoint
+lama tanpa metadata arsitektur dimuat sebagai legacy (8 blok, 6 head).
+Untuk menjalankan model lama gunakan --sample --out runs --method two.
+Gunakan --arch legacy --out runs/baseline untuk training baru model lama.
 
 ## Eksperimen
 
@@ -63,7 +51,7 @@ evaluasi epsilon. Tidak ada evaluasi tambahan untuk guidance.
 
 ## Membaca hasil
 
-runs/<metode>/ berisi last.pt, loss.csv, sampel EMA dan lintasan empat
+runs/tiny/<metode>/ berisi last.pt, loss.csv, sampel EMA dan lintasan empat
 contoh pertama. Untuk satu digit tambahkan --digit 7 pada perintah sample
 dan compare. Gunakan seed, microbatch, epoch dan digit yang sama. Tanpa
 --digit setiap baris pada satu panel memuat empat contoh kelas 0 sampai 9
@@ -76,5 +64,3 @@ Jumlah data dan update sama, tetapi metode boundary memproses dua input
 per gambar saat training. Pada two, solusi MSE ideal untuk tahap awal
 adalah rata-rata bersyarat kelas. Pada one, komponen noise dapat disalin.
 Perbedaan sampling boundary juga memengaruhi hasil perbandingan.
-
-Arsip percobaan sebelumnya dan kode aslinya berada di runs/legacy/.
