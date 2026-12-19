@@ -1,0 +1,11 @@
+[project]
+name = "diffusion-model"
+version = "0.2.0"
+description = "MNIST RegisterViT boundary and DDPM experiments"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.4.1",
+    "torchvision==0.19.1",
+    "torch-directml==0.2.5.dev240914; sys_platform == 'win32'",
+]
