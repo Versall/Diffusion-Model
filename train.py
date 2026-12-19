@@ -9,6 +9,52 @@ from optim import DirectAdamW, check_optimizer, checked, clip_checked, cpu_state
 from diffusion import losses, sample, METHODS, STEPS
 
 
+LOSS_HEADER = "epoch,train_total,train_boundary,train_noise,test_total,test_boundary,test_noise"
+GRAD_COLUMNS = ("boundary_grad_norm", "noise_grad_norm", "grad_cosine_similarity")
+
+
+def prepare_log(path, resume):
+    header = LOSS_HEADER + "," + ",".join(GRAD_COLUMNS)
+    if not resume or not path.exists() or not path.stat().st_size:
+        path.write_text(header + "\n")
+        return
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    if lines[0] == header:
+        return
+    if lines[0] != LOSS_HEADER:
+        raise ValueError(f"Unrecognized loss header in {path}")
+    # Old epochs have no recorded gradients. Keep them distinct from zeros.
+    tmp = path.with_suffix(".csv.tmp")
+    tmp.write_text(header + "\n" + "".join(row + ",nan,nan,nan\n" for row in lines[1:] if row))
+    tmp.replace(path)
+
+
+def accumulate_boundary(loss, params, fraction, previous):
+    # autograd.grad leaves .grad untouched for the normal optimizer backward.
+    grads = torch.autograd.grad(loss * fraction, params, retain_graph=True)
+    if previous is None:
+        return [g.detach().clone() for g in grads]
+    for buf, g in zip(previous, grads):
+        buf.add_(g.detach())
+    return previous
+
+
+@torch.no_grad()
+def gradient_metrics(params, boundary, weight):
+    # g_total = weight * g_boundary + g_noise, after all microbatches.
+    def flat(tensors):
+        return torch.cat([g.reshape(-1) for g in tensors])
+
+    gb = flat(boundary)
+    gn = flat(p.grad for p in params)
+    gn.add_(gb, alpha=-weight)
+    if gb.device.type not in ("cpu", "cuda"):
+        gb, gn = gb.cpu(), gn.cpu()
+    nb, nn = gb.norm(), gn.norm()
+    cosine = (torch.dot(gb, gn) / (nb * nn)).clamp(-1, 1)
+    return torch.stack((nb, nn, cosine)).cpu().tolist()
+
+
 def main(*, device="auto", batch=8, micro=2, out="runs/tiny", all_steps=False):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -169,12 +215,14 @@ def run(a, method, parser):
     loader = torch.utils.data.DataLoader(data, batch_size=a.batch, shuffle=True)
     test = torch.utils.data.DataLoader(valid, batch_size=a.batch)
     log = out / "loss.csv"
-    if start == 0 and not a.quick:
-        log.write_text("epoch,train_total,train_boundary,train_noise,test_total,test_boundary,test_noise\n")
+    if not a.quick:
+        prepare_log(log, start > 0)
+    params = tuple(p for p in net.parameters() if p.requires_grad)
     for epoch in range(start+1, a.epochs+1):
         torch.manual_seed(a.seed+epoch)
         net.train()
         metrics = []
+        grad_batches = []
         for train, batches, model in [(True, loader, net), (False, test, ema)]:
             if not train:
                 torch.manual_seed(a.seed)
@@ -189,6 +237,7 @@ def run(a, method, parser):
                 if first:
                     print("Moving batch to", device)
                 if train:
+                    boundary_grad = None
                     opt.zero_grad(set_to_none=True)
                 vals = torch.zeros(3, device=device)
                 for offset in range(0, len(x), a.micro):
@@ -207,6 +256,8 @@ def run(a, method, parser):
                     if train:
                         if trace:
                             print("Backward...")
+                        if method != "ddpm":
+                            boundary_grad = accumulate_boundary(ls[1], params, fraction, boundary_grad)
                         (ls[0]*fraction).backward()
                         if a.sync:
                             for name, p in net.named_parameters():
@@ -223,7 +274,12 @@ def run(a, method, parser):
                     if first:
                         net.pos.grad.detach().cpu()
                         print("Gradient clipping...")
+                    if boundary_grad is not None:
+                        grad_batches.append(gradient_metrics(params, boundary_grad, a.weight))
+                        del boundary_grad
                     norm = clip_checked(net, where)
+                    if method == "ddpm":
+                        grad_batches.append((math.nan, norm, math.nan))
                     if first:
                         print("AdamW...")
                     opt.step()
@@ -250,6 +306,12 @@ def run(a, method, parser):
                     return
             metrics.extend((sums/len(batches.dataset)).tolist())
         print(epoch, metrics, flush=True)
+        # Average per optimizer step. Ignore undefined cosines for zero norms.
+        for name, values in zip(GRAD_COLUMNS, zip(*grad_batches)):
+            valid = [v for v in values if not math.isnan(v)]
+            value = math.fsum(valid) / len(valid) if valid else math.nan
+            metrics.append(value)
+            print(f"{name}={value:.6g}")
         with log.open("a") as f:
             f.write(",".join(map(str, [epoch]+metrics))+"\n")
         print("Saving checkpoint...")
